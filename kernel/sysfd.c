@@ -28,17 +28,18 @@ sys_lsfd(void)
 
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->pid == pid && p->state != UNUSED && p->state != ZOMBIE)
+    if(p->pid == pid &&
+       (p->state == SLEEPING || p->state == RUNNABLE || p->state == RUNNING))
       break;
     release(&p->lock);
   }
   if(p == &proc[NPROC])
-    return -1;                       // policy: unknown/dead pid
+    return -1;
 
   for(int i = 0; i < NOFILE && n < max; i++){
     struct file *f = p->ofile[i];
     if(f == 0)
-      continue;                      // closed slot
+      continue;
     tmp[n].fd = i;
     if(f->type == FD_PIPE)
       tmp[n].type = FDT_PIPE;

@@ -4,17 +4,14 @@
 #include "kernel/fdinfo.h"
 #include "user/user.h"
 
-static int tests, fails, n0;
+static int checks, fails, n0;
 
-#define CHECK(c, msg) do { tests++; \
-  if(c) printf("  [PASS] %s\n", msg); \
-  else { fails++; printf("  [FAIL] %s (line %d)\n", msg, __LINE__); } \
-} while(0)
+#define CHECK(c, msg) do { checks++; if(!(c)){ fails++; \
+  printf("  FAIL %s (line %d)\n", msg, __LINE__); } } while(0)
 
-#define CHECK_EQ(a, e, msg) do { int _a = (a), _e = (e); tests++; \
-  if(_a == _e) printf("  [PASS] %s (= %d)\n", msg, _a); \
-  else { fails++; \
-    printf("  [FAIL] %s: got %d, want %d (line %d)\n", msg, _a, _e, __LINE__); } \
+#define CHECK_EQ(a, e, msg) do { int _a = (a), _e = (e); checks++; \
+  if(_a != _e){ fails++; \
+    printf("  FAIL %s: got %d, want %d (line %d)\n", msg, _a, _e, __LINE__); } \
 } while(0)
 
 static char *
@@ -29,12 +26,6 @@ tname(int t)
   return "???";
 }
 
-static void
-section(char *s)
-{
-  printf("\n=== %s ===\n", s);
-}
-
 // type of fd in snapshot, 0 if absent
 static int
 ty(struct fdinfo *fi, int n, int fd)
@@ -45,37 +36,25 @@ ty(struct fdinfo *fi, int n, int fd)
   return 0;
 }
 
-// snapshot + print table
 static int
-show(char *label, int pid, struct fdinfo *fi)
+get(int pid, struct fdinfo *fi)
 {
-  int n = lsfd(pid, fi, NOFILE);
-  printf("  lsfd(pid=%d) [%s] -> %d\n", pid, label, n);
-  for(int i = 0; i < n; i++)
-    printf("      fd %d: %s\n", fi[i].fd, tname(fi[i].type));
-  return n;
+  return lsfd(pid, fi, NOFILE);
 }
 
 static void
 t_baseline(void)
 {
   struct fdinfo a[NOFILE], b[NOFILE];
-  int pid = getpid();
-  section("baseline: fresh process");
-  int n = n0 = show("baseline", pid, a);
-  CHECK_EQ(n, 3, "exactly 3 fds open");
+  int n = n0 = get(getpid(), a);
+  CHECK_EQ(n, 3, "baseline fd count");
   for(int fd = 0; fd < 3; fd++)
     CHECK_EQ(ty(a, n, fd), FDT_CONSOLE, "std fd is console");
-  CHECK(a[0].fd == 0 && a[1].fd == 1 && a[2].fd == 2, "entries in ascending fd order");
-
-  printf("  calling lsfd again, expecting identical result\n");
-  int m = lsfd(pid, b, NOFILE);
-  CHECK_EQ(m, n, "repeat call same count");
-  int same = 1;
+  CHECK(a[0].fd == 0 && a[1].fd == 1 && a[2].fd == 2, "ascending order");
+  int m = get(getpid(), b);
+  CHECK_EQ(m, n, "repeat call count");
   for(int i = 0; i < n && i < m; i++)
-    if(a[i].fd != b[i].fd || a[i].type != b[i].type)
-      same = 0;
-  CHECK(same, "repeat call same contents");
+    CHECK(a[i].fd == b[i].fd && a[i].type == b[i].type, "repeat call contents");
 }
 
 static void
@@ -83,52 +62,40 @@ t_types(void)
 {
   struct fdinfo fi[NOFILE];
   int p[2];
-  section("types: pipe, file, console, other device");
-
-  CHECK(pipe(p) == 0, "pipe() succeeded");
-  printf("  pipe -> read fd %d, write fd %d\n", p[0], p[1]);
+  CHECK(pipe(p) == 0, "pipe");
   int ff = open("README", O_RDONLY);
-  printf("  open README -> fd %d\n", ff);
   int cf = open("console", O_RDWR);
-  printf("  open console -> fd %d\n", cf);
   mknod("tdev", 2, 0);
   int df = open("tdev", O_RDWR);
-  printf("  mknod tdev major 2, open -> fd %d\n", df);
-  CHECK(ff >= 0 && cf >= 0 && df >= 0, "all opens succeeded");
+  CHECK(ff >= 0 && cf >= 0 && df >= 0, "opens");
 
-  int n = show("after opens", getpid(), fi);
-  CHECK_EQ(n, n0 + 5, "count = baseline + pipe(2) + file + console + dev");
-  CHECK_EQ(ty(fi, n, p[0]), FDT_PIPE, "pipe read end is pipe");
-  CHECK_EQ(ty(fi, n, p[1]), FDT_PIPE, "pipe write end is pipe");
-  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "README is file");
-  CHECK_EQ(ty(fi, n, cf), FDT_CONSOLE, "console opened by name is console");
-  CHECK_EQ(ty(fi, n, df), FDT_DEV, "major-2 node is generic device");
+  int n = get(getpid(), fi);
+  CHECK_EQ(n, n0 + 5, "count with pipe+file+console+dev");
+  CHECK_EQ(ty(fi, n, p[0]), FDT_PIPE, "pipe read end");
+  CHECK_EQ(ty(fi, n, p[1]), FDT_PIPE, "pipe write end");
+  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "regular file");
+  CHECK_EQ(ty(fi, n, cf), FDT_CONSOLE, "console by name");
+  CHECK_EQ(ty(fi, n, df), FDT_DEV, "other device");
 
   close(p[0]); close(p[1]); close(ff); close(cf); close(df);
   unlink("tdev");
-  printf("  closed everything, removed tdev\n");
-  n = show("after closes", getpid(), fi);
-  CHECK_EQ(n, n0, "back to baseline");
+  CHECK_EQ(get(getpid(), fi), n0, "back to baseline");
 }
 
 static void
 t_dup(void)
 {
   struct fdinfo fi[NOFILE];
-  section("dup: two descriptors, one open file");
   int ff = open("README", O_RDONLY);
   int d = dup(ff);
-  printf("  open README -> fd %d, dup -> fd %d\n", ff, d);
-  int n = show("after dup", getpid(), fi);
-  CHECK_EQ(n, n0 + 2, "dup adds exactly one entry");
-  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "original is file");
-  CHECK_EQ(ty(fi, n, d), FDT_FILE, "duplicate is file");
-
+  int n = get(getpid(), fi);
+  CHECK_EQ(n, n0 + 2, "dup adds entry");
+  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "original type");
+  CHECK_EQ(ty(fi, n, d), FDT_FILE, "dup type");
   close(ff);
-  printf("  closed original fd %d\n", ff);
-  n = show("after closing original", getpid(), fi);
+  n = get(getpid(), fi);
   CHECK_EQ(ty(fi, n, ff), 0, "original absent");
-  CHECK_EQ(ty(fi, n, d), FDT_FILE, "duplicate still listed");
+  CHECK_EQ(ty(fi, n, d), FDT_FILE, "dup survives");
   close(d);
 }
 
@@ -136,23 +103,17 @@ static void
 t_closed(void)
 {
   struct fdinfo fi[NOFILE];
-  section("closed descriptors and slot reuse");
   int a = open("README", O_RDONLY);
-  printf("  open README -> fd %d\n", a);
-  int n = show("open", getpid(), fi);
+  int n = get(getpid(), fi);
   CHECK_EQ(ty(fi, n, a), FDT_FILE, "open fd listed");
-
   close(a);
-  printf("  close(%d)\n", a);
-  n = show("closed", getpid(), fi);
-  CHECK_EQ(ty(fi, n, a), 0, "closed fd not listed");
-  CHECK_EQ(n, n0, "count back to baseline");
-
+  n = get(getpid(), fi);
+  CHECK_EQ(ty(fi, n, a), 0, "closed fd absent");
+  CHECK_EQ(n, n0, "count after close");
   int b = open("README", O_RDONLY);
-  printf("  reopen -> fd %d\n", b);
-  CHECK_EQ(b, a, "kernel reuses lowest free fd");
-  n = show("reopened", getpid(), fi);
-  CHECK_EQ(ty(fi, n, b), FDT_FILE, "reused slot listed again");
+  CHECK_EQ(b, a, "lowest fd reused");
+  n = get(getpid(), fi);
+  CHECK_EQ(ty(fi, n, b), FDT_FILE, "reused slot listed");
   close(b);
 }
 
@@ -161,24 +122,20 @@ t_max(void)
 {
   struct fdinfo fi[NOFILE], big[64];
   int pid = getpid();
-  section("max argument: truncation and bounds");
   int a = open("README", O_RDONLY);
   int b = open("README", O_RDONLY);
-  int total = n0 + 2;
-  printf("  table has %d entries (fds up to %d)\n", total, b);
 
-  CHECK_EQ(lsfd(pid, fi, 0), 0, "max=0 returns 0");
-  CHECK_EQ(lsfd(pid, fi, 1), 1, "max=1 returns 1");
+  CHECK_EQ(lsfd(pid, fi, 0), 0, "max=0");
+  CHECK_EQ(lsfd(pid, fi, 1), 1, "max=1");
   CHECK_EQ(fi[0].fd, 0, "max=1 keeps lowest fd");
-  CHECK_EQ(lsfd(pid, fi, 2), 2, "max=2 returns 2");
-  CHECK_EQ(fi[1].fd, 1, "second entry is fd 1");
-  CHECK_EQ(lsfd(pid, fi, -1), -1, "negative max rejected");
+  CHECK_EQ(lsfd(pid, fi, 2), 2, "max=2");
+  CHECK_EQ(fi[1].fd, 1, "second entry fd 1");
+  CHECK_EQ(lsfd(pid, fi, -1), -1, "negative max");
 
-  printf("  filling 64-entry buffer with 0xff sentinels, then calling\n");
   memset(big, 0xff, sizeof(big));
   int n = lsfd(pid, big, 64);
-  CHECK_EQ(n, total, "large max returns every entry");
-  CHECK(big[n].fd == -1 && big[n].type == -1, "entry past n untouched");
+  CHECK_EQ(n, n0 + 2, "large max returns all");
+  CHECK(big[n].fd == -1 && big[n].type == -1, "no write past n");
   CHECK_EQ(big[n-1].fd, b, "last entry is highest fd");
   close(a); close(b);
 }
@@ -188,63 +145,51 @@ t_full(void)
 {
   struct fdinfo fi[NOFILE];
   int fds[NOFILE], k = 0;
-  section("full descriptor table");
   while(k < NOFILE){
     int f = open("README", O_RDONLY);
     if(f < 0) break;
     fds[k++] = f;
   }
-  printf("  opened %d extra fds until open() failed\n", k);
-  CHECK_EQ(k, NOFILE - n0, "table fills exactly to NOFILE");
+  CHECK_EQ(k, NOFILE - n0, "table fills to NOFILE");
   CHECK(open("README", O_RDONLY) < 0, "open on full table fails");
-  int n = show("full", getpid(), fi);
-  CHECK_EQ(n, NOFILE, "snapshot has NOFILE entries");
-  int missing = 0;
+  int n = get(getpid(), fi);
+  CHECK_EQ(n, NOFILE, "full table count");
   for(int i = 0; i < NOFILE; i++)
-    if(ty(fi, n, i) == 0)
-      missing++;
-  CHECK_EQ(missing, 0, "every slot 0..NOFILE-1 populated");
+    CHECK(ty(fi, n, i) != 0, "slot populated");
   for(int i = 0; i < k; i++)
     close(fds[i]);
-  printf("  closed the extra fds\n");
-  CHECK_EQ(lsfd(getpid(), fi, NOFILE), n0, "drained back to baseline");
+  CHECK_EQ(get(getpid(), fi), n0, "drained");
 }
 
 static void
 t_badpid(void)
 {
   struct fdinfo fi[NOFILE];
-  section("invalid PID policy: return -1");
-  printf("  policy: pid must name a live (non-unused, non-zombie) process\n");
-  CHECK_EQ(lsfd(0, fi, NOFILE), -1, "pid 0 (unused slots carry pid 0)");
-  CHECK_EQ(lsfd(-1, fi, NOFILE), -1, "pid -1");
-  CHECK_EQ(lsfd(9999, fi, NOFILE), -1, "pid 9999 never created");
-  CHECK_EQ(lsfd(0x7fffffff, fi, NOFILE), -1, "pid INT_MAX");
+  CHECK_EQ(get(0, fi), -1, "pid 0");
+  CHECK_EQ(get(-1, fi), -1, "pid -1");
+  CHECK_EQ(get(9999, fi), -1, "pid 9999");
+  CHECK_EQ(get(0x7fffffff, fi), -1, "pid INT_MAX");
 }
 
 static void
 t_badbuf(void)
 {
   int pid = getpid();
-  section("bad user buffers");
-  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 4), -1, "address at top of VA space");
+  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 4), -1, "top of VA space");
   CHECK_EQ(lsfd(pid, (struct fdinfo*)0x80000000UL, 4), -1, "kernel address");
-  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 0), 0, "bad buffer but max=0: never touched");
-
+  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 0), 0, "bad buffer, max=0");
   uint64 top = ((uint64)sbrk(0) + 4095) & ~4095UL;
-  printf("  heap ends at page boundary %p; buffer starts 4 bytes before\n", (void*)top);
-  CHECK_EQ(lsfd(pid, (struct fdinfo*)(top - 4), 4), -1, "buffer straddling unmapped page");
+  CHECK_EQ(lsfd(pid, (struct fdinfo*)(top - 4), 4), -1, "straddles unmapped page");
 }
 
 static void
 t_init(void)
 {
   struct fdinfo fi[NOFILE];
-  section("inspecting another process: init (pid 1)");
-  int n = show("init", 1, fi);
-  CHECK(n >= 3, "init has at least 3 fds");
+  int n = get(1, fi);
+  CHECK(n >= 3, "init has fds");
   for(int fd = 0; fd < 3; fd++)
-    CHECK_EQ(ty(fi, n, fd), FDT_CONSOLE, "init std fd is console");
+    CHECK_EQ(ty(fi, n, fd), FDT_CONSOLE, "init std fd");
 }
 
 static void
@@ -253,11 +198,8 @@ t_child(void)
   struct fdinfo fi[NOFILE];
   char c;
   int sp[2], hold[2];
-  section("child process: inherited then modified table");
   pipe(sp); pipe(hold);
   int ff = open("README", O_RDONLY);
-  printf("  parent: README fd %d, sync pipe %d/%d, hold pipe %d/%d\n",
-         ff, sp[0], sp[1], hold[0], hold[1]);
 
   int pid = fork();
   if(pid == 0){
@@ -266,28 +208,25 @@ t_child(void)
     read(hold[0], &c, 1);
     exit(0);
   }
-  printf("  forked child pid %d; waiting for it to close fds 0, %d, %d\n",
-         pid, sp[0], hold[1]);
   read(sp[0], &c, 1);
 
-  int n = show("child", pid, fi);
-  CHECK_EQ(n, n0 + 2, "child entry count");
+  int n = get(pid, fi);
+  CHECK_EQ(n, n0 + 2, "child count");
   CHECK_EQ(ty(fi, n, 0), 0, "child closed fd 0");
-  CHECK_EQ(ty(fi, n, 1), FDT_CONSOLE, "child fd 1 console");
-  CHECK_EQ(ty(fi, n, 2), FDT_CONSOLE, "child fd 2 console");
-  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "child inherited README");
-  CHECK_EQ(ty(fi, n, sp[1]), FDT_PIPE, "child kept sync write end");
-  CHECK_EQ(ty(fi, n, hold[0]), FDT_PIPE, "child kept hold read end");
+  CHECK_EQ(ty(fi, n, 1), FDT_CONSOLE, "child fd 1");
+  CHECK_EQ(ty(fi, n, 2), FDT_CONSOLE, "child fd 2");
+  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "child inherited file");
+  CHECK_EQ(ty(fi, n, sp[1]), FDT_PIPE, "child sync write end");
+  CHECK_EQ(ty(fi, n, hold[0]), FDT_PIPE, "child hold read end");
   CHECK_EQ(ty(fi, n, sp[0]), 0, "child closed sync read end");
   CHECK_EQ(ty(fi, n, hold[1]), 0, "child closed hold write end");
 
-  int pn = show("parent, unaffected", getpid(), fi);
-  CHECK_EQ(ty(fi, pn, 0), FDT_CONSOLE, "parent fd 0 still open");
+  int pn = get(getpid(), fi);
+  CHECK_EQ(ty(fi, pn, 0), FDT_CONSOLE, "parent fd 0 unaffected");
 
   write(hold[1], "x", 1);
   wait(0);
-  printf("  child released and reaped\n");
-  CHECK_EQ(lsfd(pid, fi, NOFILE), -1, "reaped child rejected");
+  CHECK_EQ(get(pid, fi), -1, "reaped child");
   close(sp[0]); close(sp[1]); close(hold[0]); close(hold[1]); close(ff);
 }
 
@@ -295,24 +234,21 @@ static void
 t_zombie(void)
 {
   struct fdinfo fi[NOFILE];
-  section("zombie and reaped processes");
   int pid = fork();
   if(pid == 0)
     exit(0);
-  printf("  forked child %d, exits immediately, parent does not wait yet\n", pid);
   pause(10);
-  CHECK_EQ(lsfd(pid, fi, NOFILE), -1, "zombie rejected");
+  CHECK_EQ(get(pid, fi), -1, "zombie");
   wait(0);
-  printf("  reaped child %d\n", pid);
-  CHECK_EQ(lsfd(pid, fi, NOFILE), -1, "reaped pid rejected");
+  CHECK_EQ(get(pid, fi), -1, "reaped");
 }
 
+// Child table is {0,1,2 console} plus, transiently, fd 3 = README.
 static void
 t_stress(void)
 {
   struct fdinfo fi[NOFILE];
-  int n3 = 0, n4 = 0, bad = 0, N = 2000;
-  section("stress: poll a child that opens/closes in a tight loop");
+  int n3 = 0, n4 = 0, bad = 0;
   int pid = fork();
   if(pid == 0){
     for(;;){
@@ -320,41 +256,108 @@ t_stress(void)
       if(f >= 0) close(f);
     }
   }
-  printf("  child %d churning; taking %d samples\n", pid, N);
-  for(int i = 0; i < N; i++){
-    int n = lsfd(pid, fi, NOFILE);
-    if(n == 3) n3++;
-    else if(n == 4) n4++;
-    else { bad++; continue; }
-    for(int j = 0; j < n; j++)
-      if(fi[j].type < FDT_PIPE || fi[j].type > FDT_DEV)
-        bad++;
+  for(int i = 0; i < 2000; i++){
+    int n = get(pid, fi);
+    int ok = (n == 3 || n == 4);
+    if(ok){
+      for(int j = 0; j < n; j++)
+        if(fi[j].fd != j)
+          ok = 0;
+      for(int fd = 0; fd < 3; fd++)
+        if(ty(fi, n, fd) != FDT_CONSOLE)
+          ok = 0;
+      if(n == 4 && ty(fi, n, 3) != FDT_FILE)
+        ok = 0;
+    }
+    if(!ok){
+      if(++bad <= 3){
+        printf("  bad snapshot n=%d:", n);
+        for(int j = 0; j < n; j++)
+          printf(" %d:%s", fi[j].fd, tname(fi[j].type));
+        printf("\n");
+      }
+    } else if(n == 3)
+      n3++;
+    else
+      n4++;
   }
-  printf("  samples: %d saw 3 fds, %d saw 4 fds, %d bad\n", n3, n4, bad);
-  CHECK_EQ(bad, 0, "counts and types stay sane under races");
+  CHECK_EQ(bad, 0, "all snapshots exact");
+  CHECK(n3 > 0 && n4 > 0, "both table shapes observed");
   kill(pid);
   wait(0);
+}
+
+// exec lsfd with output discarded into a scratch file
+static void
+runcli(char *label, char **argv, int want)
+{
+  int st = -99;
+  int pid = fork();
+  if(pid == 0){
+    int fd = open("lsfd.tmp", O_CREATE | O_WRONLY);
+    close(1); dup(fd);
+    close(2); dup(fd);
+    exec(argv[0], argv);
+    exit(99);
+  }
+  wait(&st);
+  CHECK_EQ(st, want, label);
+}
+
+static void
+t_cli(void)
+{
+  char *self[]  = {"lsfd", 0};
+  char *one[]   = {"lsfd", "1", 0};
+  char *nopid[] = {"lsfd", "9999", 0};
+  char *junk[]  = {"lsfd", "1junk", 0};
+  char *zero[]  = {"lsfd", "0", 0};
+  char *neg[]   = {"lsfd", "-1", 0};
+  char *ovf[]   = {"lsfd", "2147483648", 0};
+  char *empty[] = {"lsfd", "", 0};
+  char *extra[] = {"lsfd", "1", "extra", 0};
+
+  runcli("lsfd", self, 0);
+  runcli("lsfd 1", one, 0);
+  runcli("lsfd 9999", nopid, 1);
+  runcli("lsfd 1junk", junk, 1);
+  runcli("lsfd 0", zero, 1);
+  runcli("lsfd -1", neg, 1);
+  runcli("lsfd 2147483648", ovf, 1);
+  runcli("lsfd ''", empty, 1);
+  runcli("lsfd 1 extra", extra, 1);
+  unlink("lsfd.tmp");
+}
+
+static void
+runtest(char *name, void (*f)(void))
+{
+  int before = fails;
+  f();
+  printf("%s: %s\n", name, fails == before ? "OK" : "FAILED");
 }
 
 int
 main(void)
 {
-  printf("lsfdtest starting (pid %d)\n", getpid());
-  t_baseline();
-  t_types();
-  t_dup();
-  t_closed();
-  t_max();
-  t_full();
-  t_badpid();
-  t_badbuf();
-  t_init();
-  t_child();
-  t_zombie();
-  t_stress();
+  runtest("baseline", t_baseline);
+  runtest("types", t_types);
+  runtest("dup", t_dup);
+  runtest("closed", t_closed);
+  runtest("max", t_max);
+  runtest("full", t_full);
+  runtest("badpid", t_badpid);
+  runtest("badbuf", t_badbuf);
+  runtest("init", t_init);
+  runtest("child", t_child);
+  runtest("zombie", t_zombie);
+  runtest("stress", t_stress);
+  runtest("cli", t_cli);
 
-  printf("\n=== summary ===\n");
-  printf("  %d checks, %d passed, %d failed\n", tests, tests - fails, fails);
-  printf(fails ? "  RESULT: FAIL\n" : "  RESULT: ALL PASS\n");
-  exit(fails ? 1 : 0);
+  if(fails){
+    printf("lsfdtest: %d of %d checks FAILED\n", fails, checks);
+    exit(1);
+  }
+  printf("ALL TESTS PASSED (%d checks)\n", checks);
+  exit(0);
 }
