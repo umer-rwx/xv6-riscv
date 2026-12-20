@@ -4,15 +4,29 @@
 #include "kernel/fdinfo.h"
 #include "user/user.h"
 
-static int checks, fails, n0;
+static int checks, fails, n0, verbose = 1;
+static char *cur = "";
 
-#define CHECK(c, msg) do { checks++; if(!(c)){ fails++; \
-  printf("  FAIL %s (line %d)\n", msg, __LINE__); } } while(0)
+static void
+result(int ok, char *msg, int line, int got, int want, int eq)
+{
+  checks++;
+  if(ok){
+    if(verbose)
+      printf("ok %d - %s: %s\n", checks, cur, msg);
+    return;
+  }
+  fails++;
+  if(eq)
+    printf("not ok %d - %s: %s (got %d, want %d) [line %d]\n",
+           checks, cur, msg, got, want, line);
+  else
+    printf("not ok %d - %s: %s [line %d]\n", checks, cur, msg, line);
+}
 
-#define CHECK_EQ(a, e, msg) do { int _a = (a), _e = (e); checks++; \
-  if(_a != _e){ fails++; \
-    printf("  FAIL %s: got %d, want %d (line %d)\n", msg, _a, _e, __LINE__); } \
-} while(0)
+#define CHECK(c, msg) result((c) != 0, msg, __LINE__, 0, 0, 0)
+#define CHECK_EQ(a, e, msg) do { int _a = (a), _e = (e); \
+  result(_a == _e, msg, __LINE__, _a, _e, 1); } while(0)
 
 static char *
 tname(int t)
@@ -47,14 +61,18 @@ t_baseline(void)
 {
   struct fdinfo a[NOFILE], b[NOFILE];
   int n = n0 = get(getpid(), a);
-  CHECK_EQ(n, 3, "baseline fd count");
-  for(int fd = 0; fd < 3; fd++)
-    CHECK_EQ(ty(a, n, fd), FDT_CONSOLE, "std fd is console");
+  CHECK_EQ(n, 3, "fd count");
+  CHECK_EQ(ty(a, n, 0), FDT_CONSOLE, "fd 0 is console");
+  CHECK_EQ(ty(a, n, 1), FDT_CONSOLE, "fd 1 is console");
+  CHECK_EQ(ty(a, n, 2), FDT_CONSOLE, "fd 2 is console");
   CHECK(a[0].fd == 0 && a[1].fd == 1 && a[2].fd == 2, "ascending order");
   int m = get(getpid(), b);
   CHECK_EQ(m, n, "repeat call count");
+  int same = 1;
   for(int i = 0; i < n && i < m; i++)
-    CHECK(a[i].fd == b[i].fd && a[i].type == b[i].type, "repeat call contents");
+    if(a[i].fd != b[i].fd || a[i].type != b[i].type)
+      same = 0;
+  CHECK(same, "repeat call contents");
 }
 
 static void
@@ -62,20 +80,20 @@ t_types(void)
 {
   struct fdinfo fi[NOFILE];
   int p[2];
-  CHECK(pipe(p) == 0, "pipe");
+  CHECK(pipe(p) == 0, "pipe created");
   int ff = open("README", O_RDONLY);
   int cf = open("console", O_RDWR);
   mknod("tdev", 2, 0);
   int df = open("tdev", O_RDWR);
-  CHECK(ff >= 0 && cf >= 0 && df >= 0, "opens");
+  CHECK(ff >= 0 && cf >= 0 && df >= 0, "opens succeed");
 
   int n = get(getpid(), fi);
   CHECK_EQ(n, n0 + 5, "count with pipe+file+console+dev");
   CHECK_EQ(ty(fi, n, p[0]), FDT_PIPE, "pipe read end");
   CHECK_EQ(ty(fi, n, p[1]), FDT_PIPE, "pipe write end");
   CHECK_EQ(ty(fi, n, ff), FDT_FILE, "regular file");
-  CHECK_EQ(ty(fi, n, cf), FDT_CONSOLE, "console by name");
-  CHECK_EQ(ty(fi, n, df), FDT_DEV, "other device");
+  CHECK_EQ(ty(fi, n, cf), FDT_CONSOLE, "console opened by name");
+  CHECK_EQ(ty(fi, n, df), FDT_DEV, "non-console device");
 
   close(p[0]); close(p[1]); close(ff); close(cf); close(df);
   unlink("tdev");
@@ -89,13 +107,13 @@ t_dup(void)
   int ff = open("README", O_RDONLY);
   int d = dup(ff);
   int n = get(getpid(), fi);
-  CHECK_EQ(n, n0 + 2, "dup adds entry");
-  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "original type");
-  CHECK_EQ(ty(fi, n, d), FDT_FILE, "dup type");
+  CHECK_EQ(n, n0 + 2, "dup adds an entry");
+  CHECK_EQ(ty(fi, n, ff), FDT_FILE, "original is file");
+  CHECK_EQ(ty(fi, n, d), FDT_FILE, "duplicate is file");
   close(ff);
   n = get(getpid(), fi);
-  CHECK_EQ(ty(fi, n, ff), 0, "original absent");
-  CHECK_EQ(ty(fi, n, d), FDT_FILE, "dup survives");
+  CHECK_EQ(ty(fi, n, ff), 0, "original absent after close");
+  CHECK_EQ(ty(fi, n, d), FDT_FILE, "duplicate survives");
   close(d);
 }
 
@@ -125,17 +143,17 @@ t_max(void)
   int a = open("README", O_RDONLY);
   int b = open("README", O_RDONLY);
 
-  CHECK_EQ(lsfd(pid, fi, 0), 0, "max=0");
-  CHECK_EQ(lsfd(pid, fi, 1), 1, "max=1");
+  CHECK_EQ(lsfd(pid, fi, 0), 0, "max=0 returns 0");
+  CHECK_EQ(lsfd(pid, fi, 1), 1, "max=1 returns 1");
   CHECK_EQ(fi[0].fd, 0, "max=1 keeps lowest fd");
-  CHECK_EQ(lsfd(pid, fi, 2), 2, "max=2");
-  CHECK_EQ(fi[1].fd, 1, "second entry fd 1");
-  CHECK_EQ(lsfd(pid, fi, -1), -1, "negative max");
+  CHECK_EQ(lsfd(pid, fi, 2), 2, "max=2 returns 2");
+  CHECK_EQ(fi[1].fd, 1, "second entry is fd 1");
+  CHECK_EQ(lsfd(pid, fi, -1), -1, "negative max rejected");
 
   memset(big, 0xff, sizeof(big));
   int n = lsfd(pid, big, 64);
   CHECK_EQ(n, n0 + 2, "large max returns all");
-  CHECK(big[n].fd == -1 && big[n].type == -1, "no write past n");
+  CHECK(big[n].fd == -1 && big[n].type == -1, "nothing written past n");
   CHECK_EQ(big[n-1].fd, b, "last entry is highest fd");
   close(a); close(b);
 }
@@ -154,11 +172,14 @@ t_full(void)
   CHECK(open("README", O_RDONLY) < 0, "open on full table fails");
   int n = get(getpid(), fi);
   CHECK_EQ(n, NOFILE, "full table count");
+  int missing = 0;
   for(int i = 0; i < NOFILE; i++)
-    CHECK(ty(fi, n, i) != 0, "slot populated");
+    if(ty(fi, n, i) == 0)
+      missing++;
+  CHECK_EQ(missing, 0, "every slot populated");
   for(int i = 0; i < k; i++)
     close(fds[i]);
-  CHECK_EQ(get(getpid(), fi), n0, "drained");
+  CHECK_EQ(get(getpid(), fi), n0, "drained to baseline");
 }
 
 static void
@@ -177,7 +198,7 @@ t_badbuf(void)
   int pid = getpid();
   CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 4), -1, "top of VA space");
   CHECK_EQ(lsfd(pid, (struct fdinfo*)0x80000000UL, 4), -1, "kernel address");
-  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 0), 0, "bad buffer, max=0");
+  CHECK_EQ(lsfd(pid, (struct fdinfo*)0x3fffffffffUL, 0), 0, "bad buffer with max=0");
   uint64 top = ((uint64)sbrk(0) + 4095) & ~4095UL;
   CHECK_EQ(lsfd(pid, (struct fdinfo*)(top - 4), 4), -1, "straddles unmapped page");
 }
@@ -188,8 +209,9 @@ t_init(void)
   struct fdinfo fi[NOFILE];
   int n = get(1, fi);
   CHECK(n >= 3, "init has fds");
-  for(int fd = 0; fd < 3; fd++)
-    CHECK_EQ(ty(fi, n, fd), FDT_CONSOLE, "init std fd");
+  CHECK_EQ(ty(fi, n, 0), FDT_CONSOLE, "init fd 0");
+  CHECK_EQ(ty(fi, n, 1), FDT_CONSOLE, "init fd 1");
+  CHECK_EQ(ty(fi, n, 2), FDT_CONSOLE, "init fd 2");
 }
 
 static void
@@ -226,7 +248,7 @@ t_child(void)
 
   write(hold[1], "x", 1);
   wait(0);
-  CHECK_EQ(get(pid, fi), -1, "reaped child");
+  CHECK_EQ(get(pid, fi), -1, "reaped child rejected");
   close(sp[0]); close(sp[1]); close(hold[0]); close(hold[1]); close(ff);
 }
 
@@ -238,12 +260,13 @@ t_zombie(void)
   if(pid == 0)
     exit(0);
   pause(10);
-  CHECK_EQ(get(pid, fi), -1, "zombie");
+  CHECK_EQ(get(pid, fi), -1, "zombie rejected");
   wait(0);
-  CHECK_EQ(get(pid, fi), -1, "reaped");
+  CHECK_EQ(get(pid, fi), -1, "reaped pid rejected");
 }
 
 // Child table is {0,1,2 console} plus, transiently, fd 3 = README.
+// Sample until both shapes have been seen (at least 2000 samples).
 static void
 t_stress(void)
 {
@@ -256,7 +279,7 @@ t_stress(void)
       if(f >= 0) close(f);
     }
   }
-  for(int i = 0; i < 2000; i++){
+  for(int i = 0; i < 50000; i++){
     int n = get(pid, fi);
     int ok = (n == 3 || n == 4);
     if(ok){
@@ -271,7 +294,7 @@ t_stress(void)
     }
     if(!ok){
       if(++bad <= 3){
-        printf("  bad snapshot n=%d:", n);
+        printf("# bad snapshot n=%d:", n);
         for(int j = 0; j < n; j++)
           printf(" %d:%s", fi[j].fd, tname(fi[j].type));
         printf("\n");
@@ -280,8 +303,12 @@ t_stress(void)
       n3++;
     else
       n4++;
+    if(i >= 1999 && n3 > 0 && n4 > 0)
+      break;
   }
-  CHECK_EQ(bad, 0, "all snapshots exact");
+  CHECK_EQ(bad, 0, "every snapshot has exact slots and types");
+  if(!(n3 > 0 && n4 > 0))
+    printf("# n3=%d n4=%d\n", n3, n4);
   CHECK(n3 > 0 && n4 > 0, "both table shapes observed");
   kill(pid);
   wait(0);
@@ -301,7 +328,7 @@ runcli(char *label, char **argv, int want)
     exit(99);
   }
   wait(&st);
-  CHECK_EQ(st, want, label);
+  result(st == want, label, __LINE__, st, want, 1);
 }
 
 static void
@@ -317,29 +344,31 @@ t_cli(void)
   char *empty[] = {"lsfd", "", 0};
   char *extra[] = {"lsfd", "1", "extra", 0};
 
-  runcli("lsfd", self, 0);
-  runcli("lsfd 1", one, 0);
-  runcli("lsfd 9999", nopid, 1);
-  runcli("lsfd 1junk", junk, 1);
-  runcli("lsfd 0", zero, 1);
-  runcli("lsfd -1", neg, 1);
-  runcli("lsfd 2147483648", ovf, 1);
-  runcli("lsfd ''", empty, 1);
-  runcli("lsfd 1 extra", extra, 1);
+  runcli("lsfd (self) exits 0", self, 0);
+  runcli("lsfd 1 exits 0", one, 0);
+  runcli("lsfd 9999 exits 1", nopid, 1);
+  runcli("lsfd 1junk exits 1", junk, 1);
+  runcli("lsfd 0 exits 1", zero, 1);
+  runcli("lsfd -1 exits 1", neg, 1);
+  runcli("lsfd 2147483648 exits 1", ovf, 1);
+  runcli("lsfd '' exits 1", empty, 1);
+  runcli("lsfd 1 extra exits 1", extra, 1);
   unlink("lsfd.tmp");
 }
 
 static void
 runtest(char *name, void (*f)(void))
 {
-  int before = fails;
+  cur = name;
   f();
-  printf("%s: %s\n", name, fails == before ? "OK" : "FAILED");
 }
 
 int
-main(void)
+main(int argc, char *argv[])
 {
+  if(argc > 1 && strcmp(argv[1], "-q") == 0)
+    verbose = 0;
+
   runtest("baseline", t_baseline);
   runtest("types", t_types);
   runtest("dup", t_dup);
@@ -354,10 +383,11 @@ main(void)
   runtest("stress", t_stress);
   runtest("cli", t_cli);
 
+  printf("1..%d\n", checks);
   if(fails){
-    printf("lsfdtest: %d of %d checks FAILED\n", fails, checks);
+    printf("# %d of %d checks FAILED\n", fails, checks);
     exit(1);
   }
-  printf("ALL TESTS PASSED (%d checks)\n", checks);
+  printf("# all %d checks passed\n", checks);
   exit(0);
 }
