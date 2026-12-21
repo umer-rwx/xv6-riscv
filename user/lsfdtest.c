@@ -314,21 +314,49 @@ t_stress(void)
   wait(0);
 }
 
-// exec lsfd with output discarded into a scratch file
+// Check the whole stream, including that there are no extra bytes.
 static void
-runcli(char *label, char **argv, int want)
+checkclioutput(char *label, char *path, char *stream, char *want)
+{
+  char buf[128];
+  int fd = open(path, O_RDONLY);
+  int n = -1;
+  int len = strlen(want);
+  if(fd >= 0){
+    n = read(fd, buf, sizeof(buf));
+    close(fd);
+  }
+  int ok = n == len && memcmp(buf, want, len) == 0;
+  if(!ok)
+    printf("# %s: %s differs from expected output\n", label, stream);
+  result(ok, stream, __LINE__, 0, 0, 0);
+}
+
+static void
+runcli(char *label, char **argv, int want, char *out, char *err)
 {
   int st = -99;
   int pid = fork();
   if(pid == 0){
-    int fd = open("lsfd.tmp", O_CREATE | O_WRONLY);
-    close(1); dup(fd);
-    close(2); dup(fd);
+    close(1);
+    if(open("lsfd.out", O_CREATE | O_TRUNC | O_WRONLY) != 1)
+      exit(99);
+    close(2);
+    if(open("lsfd.err", O_CREATE | O_TRUNC | O_WRONLY) != 2)
+      exit(99);
+    if(argv[1] == 0){
+      int ends[2];
+      if(pipe(ends) < 0)
+        exit(99);
+    }
     exec(argv[0], argv);
     exit(99);
   }
-  wait(&st);
+  if(pid > 0)
+    wait(&st);
   result(st == want, label, __LINE__, st, want, 1);
+  checkclioutput(label, "lsfd.out", "stdout", out);
+  checkclioutput(label, "lsfd.err", "stderr", err);
 }
 
 static void
@@ -344,16 +372,18 @@ t_cli(void)
   char *empty[] = {"lsfd", "", 0};
   char *extra[] = {"lsfd", "1", "extra", 0};
 
-  runcli("lsfd (self) exits 0", self, 0);
-  runcli("lsfd 1 exits 0", one, 0);
-  runcli("lsfd 9999 exits 1", nopid, 1);
-  runcli("lsfd 1junk exits 1", junk, 1);
-  runcli("lsfd 0 exits 1", zero, 1);
-  runcli("lsfd -1 exits 1", neg, 1);
-  runcli("lsfd 2147483648 exits 1", ovf, 1);
-  runcli("lsfd '' exits 1", empty, 1);
-  runcli("lsfd 1 extra exits 1", extra, 1);
-  unlink("lsfd.tmp");
+  runcli("lsfd (self) exits 0", self, 0,
+         "0\tconsole\n1\tfile\n2\tfile\n3\tpipe\n4\tpipe\n", "");
+  runcli("lsfd 1 exits 0", one, 0, "0\tconsole\n1\tconsole\n2\tconsole\n", "");
+  runcli("lsfd 9999 exits 1", nopid, 1, "", "lsfd: no such live process 9999\n");
+  runcli("lsfd 1junk exits 1", junk, 1, "", "lsfd: invalid pid '1junk'\n");
+  runcli("lsfd 0 exits 1", zero, 1, "", "lsfd: invalid pid '0'\n");
+  runcli("lsfd -1 exits 1", neg, 1, "", "lsfd: invalid pid '-1'\n");
+  runcli("lsfd 2147483648 exits 1", ovf, 1, "", "lsfd: invalid pid '2147483648'\n");
+  runcli("lsfd '' exits 1", empty, 1, "", "lsfd: invalid pid ''\n");
+  runcli("lsfd 1 extra exits 1", extra, 1, "", "usage: lsfd [pid]\n");
+  unlink("lsfd.out");
+  unlink("lsfd.err");
 }
 
 static void
