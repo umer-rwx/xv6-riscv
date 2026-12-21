@@ -330,14 +330,17 @@ kexit(int status)
   if (p == initproc)
     panic("init exiting");
 
-  // Close all open files.
+  // Detach all descriptors before releasing their file references.
+  struct file *files[NOFILE];
+  acquire(&p->lock);
   for (int fd = 0; fd < NOFILE; fd++) {
-    if (p->ofile[fd]) {
-      struct file *f = p->ofile[fd];
-      fileclose(f);
-      p->ofile[fd] = 0;
-    }
+    files[fd] = p->ofile[fd];
+    p->ofile[fd] = 0;
   }
+  release(&p->lock);
+  for (int fd = 0; fd < NOFILE; fd++)
+    if (files[fd])
+      fileclose(files[fd]);
 
   begin_op();
   iput(p->cwd);
