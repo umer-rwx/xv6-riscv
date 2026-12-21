@@ -34,20 +34,14 @@ argfd(int n, int *pfd, struct file **pf)
   return 0;
 }
 
-// Allocate a file descriptor for the given file.
-// Takes over file reference from caller on success.
+// Find the lowest free slot at or above start. Only the owning
+// process changes its descriptor table.
 static int
-fdalloc(struct file *f)
+fdfree(struct proc *p, int start)
 {
-  int fd;
-  struct proc *p = myproc();
-
-  for (fd = 0; fd < NOFILE; fd++) {
-    if (p->ofile[fd] == 0) {
-      p->ofile[fd] = f;
+  for (int fd = start; fd < NOFILE; fd++)
+    if (p->ofile[fd] == 0)
       return fd;
-    }
-  }
   return -1;
 }
 
@@ -56,12 +50,14 @@ sys_dup(void)
 {
   struct file *f;
   int fd;
+  struct proc *p = myproc();
 
-  if (argfd(0, 0, &f) < 0)
-    return -1;
-  if ((fd = fdalloc(f)) < 0)
+  if (argfd(0, 0, &f) < 0 || (fd = fdfree(p, 0)) < 0)
     return -1;
   filedup(f);
+  acquire(&p->lock);
+  p->ofile[fd] = f;
+  release(&p->lock);
   return fd;
 }
 
@@ -332,6 +328,7 @@ sys_open(void)
   int fd, omode;
   struct file *f;
   struct inode *ip;
+  struct proc *p = myproc();
   int n;
 
   argint(1, &omode);
@@ -365,7 +362,7 @@ sys_open(void)
     return -1;
   }
 
-  if ((f = filealloc()) == 0 || (fd = fdalloc(f)) < 0) {
+  if ((f = filealloc()) == 0 || (fd = fdfree(p, 0)) < 0) {
     if (f)
       fileclose(f);
     iunlockput(ip);
@@ -390,6 +387,10 @@ sys_open(void)
 
   iunlock(ip);
   end_op();
+
+  acquire(&p->lock);
+  p->ofile[fd] = f;
+  release(&p->lock);
 
   return fd;
 }
@@ -509,22 +510,17 @@ sys_pipe(void)
   argaddr(0, &fdarray);
   if (pipealloc(&rf, &wf) < 0)
     return -1;
-  fd0 = -1;
-  if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-    if (fd0 >= 0)
-      p->ofile[fd0] = 0;
-    fileclose(rf);
-    fileclose(wf);
-    return -1;
-  }
-  if (copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
+  if ((fd0 = fdfree(p, 0)) < 0 || (fd1 = fdfree(p, fd0 + 1)) < 0 ||
+      copyout(p->pagetable, p->sz, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
       copyout(p->pagetable, p->sz, fdarray + sizeof(fd0), (char *)&fd1,
               sizeof(fd1)) < 0) {
-    p->ofile[fd0] = 0;
-    p->ofile[fd1] = 0;
     fileclose(rf);
     fileclose(wf);
     return -1;
   }
+  acquire(&p->lock);
+  p->ofile[fd0] = rf;
+  p->ofile[fd1] = wf;
+  release(&p->lock);
   return 0;
 }
