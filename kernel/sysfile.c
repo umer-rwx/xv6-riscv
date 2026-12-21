@@ -95,10 +95,13 @@ sys_close(void)
 {
   int fd;
   struct file *f;
+  struct proc *p = myproc();
 
   if (argfd(0, &fd, &f) < 0)
     return -1;
-  myproc()->ofile[fd] = 0;
+  acquire(&p->lock);
+  p->ofile[fd] = 0;
+  release(&p->lock);
   fileclose(f);
   return 0;
 }
